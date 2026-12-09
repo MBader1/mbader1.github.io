@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>async-cachelab Case Study - Mohammed Bader</title>
+<meta name="description" content="Case study: a multithreaded fetch-on-miss cache in C with request coalescing, a bounded fetch throttle, and clean shutdown, verified with trace checks, Helgrind and Valgrind.">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="name" href="../index.html">Mohammed Bader</a>
+  <nav>
+    <a href="../index.html">Home</a>
+    <a href="https://github.com/MBader1">GitHub</a>
+    <a href="mailto:mbader@csus.edu">Email</a>
+  </nav>
+</header>
+
+<main>
+<h1>async-cachelab: a concurrent fetch-on-miss cache in C</h1>
+<p class="lede">A multithreaded cache that fills itself from a slow backing store, and has to stay correct and responsive while fetches are in flight.</p>
+<div class="links">
+  <a href="https://github.com/MBader1/async-cachelab">Repository</a>
+  <a href="https://github.com/MBader1/async-cachelab/blob/main/cache.c">cache.c (my code)</a>
+  <a href="https://github.com/MBader1/async-cachelab/blob/main/README.md">README</a>
+</div>
+<p class="meta">C11 &middot; pthreads &middot; Valgrind / Helgrind &middot; systems course project (Project 3)</p>
+
+<h2>1. Problem and boundary</h2>
+<p>N client threads replay a trace of <code>GET</code> and <code>PUT</code> requests against a shared in-memory cache. The cache stores values in a fixed-size memory pool (first-fit or best-fit allocation, FIFO or Clock eviction). On a miss it calls a simulated slow backing store. Doing that without racing is the hard part, because a naive version fails in four ways:</p>
+<ul>
+  <li><strong>Hits stall</strong> behind a slow fetch if the lock is held during backing-store I/O.</li>
+  <li><strong>Cache stampede:</strong> N threads that miss the same key all fetch it.</li>
+  <li><strong>Unbounded fetch concurrency</strong> overloads the backing store.</li>
+  <li><strong>Shutdown hangs</strong> if a thread sleeps on a condition variable nobody will signal.</li>
+</ul>
+
+<h3>What I wrote and what was provided</h3>
+<div class="tablewrap"><table>
+  <tr><th>Written by me</th><th>Provided by the instructor</th></tr>
+  <tr>
+    <td>In <code>cache.c</code>: the synchronization state (<code>struct cache_sync</code>), <code>cache_init</code>, <code>cache_shutdown</code>, <code>cache_destroy</code>, <code>handle_get</code> and <code>handle_put</code>. That covers the in-flight table, request coalescing, the fetch throttle, PUT-versus-fetch ordering, shutdown, and in-flight record lifetime.</td>
+    <td>Client threads and CLI (<code>main.c</code>), trace parser, simulated backing store with latency and failure injection, the pool allocator, the hash index and eviction list, the FIFO/Clock victim selection, the test harness <code>tests/check_p3.py</code>, the trace files, and the Makefile.</td>
+  </tr>
+</table></div>
+<p>The instructor allows publishing course materials, so the provided files are in the repo so it builds. The README lists the same split file by file.</p>
+
+<h2>2. Architecture and tradeoffs</h2>
+<p>One mutex guards everything shared: hash index, eviction list, pool, statistics, and an in-flight table of keys currently being fetched. The mutex is released in exactly one place, around <code>backing_fetch()</code>. A single condition variable serves every kind of waiter, and each waiter re-checks its own predicate in a loop.</p>
+
+<figure>
+<svg viewBox="0 0 640 430" role="img" aria-label="Flow of handle_get: shutdown check, hit, coalesced wait, or fetcher path with throttle, unlocked fetch, and outcome publishing" width="100%">
+  <defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#888"/></marker></defs>
+  <rect class="lock" x="10" y="8" width="620" height="414" rx="8"/>
+  <text x="22" y="26">handle_get: cache lock held unless noted</text>
+
+  <rect class="box" x="30" y="44" width="170" height="34" rx="4"/><text x="42" y="65">shutting down?</text>
+  <path class="arrow" d="M200 61 H300" marker-end="url(#ar)"/><rect class="path" x="300" y="44" width="110" height="34" rx="4"/><text x="326" y="65">ABORT</text>
+
+  <rect class="box" x="30" y="100" width="170" height="34" rx="4"/><text x="42" y="121">key in hash index?</text>
+  <path class="arrow" d="M200 117 H300" marker-end="url(#ar)"/><rect class="path" x="300" y="100" width="110" height="34" rx="4"/><text x="334" y="121">HIT</text>
+
+  <rect class="box" x="30" y="156" width="170" height="34" rx="4"/><text x="42" y="177">key in flight?</text>
+  <path class="arrow" d="M200 173 H300" marker-end="url(#ar)"/><rect class="path" x="300" y="156" width="320" height="34" rx="4"/><text x="310" y="177">COALESCED_WAIT, then HIT/FAIL/ABORT</text>
+
+  <path class="arrow" d="M115 78 V100 M115 134 V156 M115 190 V214" marker-end="url(#ar)"/>
+  <text x="124" y="94">no</text><text x="124" y="150">no</text><text x="124" y="206">no</text>
+
+  <rect class="box" x="30" y="214" width="260" height="34" rx="4"/><text x="42" y="235">MISS: push in-flight record</text>
+  <path class="arrow" d="M160 248 V266" marker-end="url(#ar)"/>
+  <rect class="box" x="30" y="266" width="260" height="34" rx="4"/><text x="42" y="287">wait while active &gt;= max_fetches</text>
+  <path class="arrow" d="M160 300 V318" marker-end="url(#ar)"/>
+  <rect class="box" x="30" y="318" width="260" height="34" rx="4"/><text x="42" y="339">active++, FETCH_START, UNLOCK</text>
+  <path class="arrow" d="M290 335 H340" marker-end="url(#ar)"/>
+  <rect class="path" x="340" y="318" width="280" height="34" rx="4"/><text x="352" y="339">backing_fetch() (slow, no lock)</text>
+  <path class="arrow" d="M480 352 V368 H160 V380" marker-end="url(#ar)"/>
+  <rect class="box" x="30" y="380" width="590" height="34" rx="4"/><text x="42" y="401">relock; unlink; insert or FAIL/REJECT/ABORT; broadcast; drain waiters</text>
+</svg>
+<figcaption>Control flow of <code>handle_get</code>. Green boxes are terminal events or the unlocked section.</figcaption>
+</figure>
+
+<h3>Decisions and why</h3>
+<ul>
+  <li><strong>Drop the lock around the fetch, and only there.</strong> Hits and operations on other keys proceed during a slow fetch. A provided check asserts that a <code>HIT</code> lands between <code>FETCH_START</code> and <code>FETCH_DONE</code> of a slow key.</li>
+  <li><strong>Register the in-flight record before waiting for a throttle slot.</strong> A request for a key that is queued behind the throttle coalesces with the queued fetch instead of taking its own slot.</li>
+  <li><strong>Stack-allocated in-flight record with a waiter count.</strong> This avoids a heap allocation per miss, but coalesced waiters hold pointers into the fetcher's stack frame. The fetcher therefore does not return until <code>waiters == 0</code>. Section 3 shows what happens without that.</li>
+  <li><strong>One condition variable with <code>broadcast</code>.</strong> It is simple and hard to get wrong, but wakes threads that go back to sleep. Per-key condition variables would cut that cost.</li>
+  <li><strong>A PUT waits for an in-flight fetch of the same key.</strong> Otherwise the fetch could finish afterwards and overwrite the newer PUT value. Oversized PUTs are rejected before the existing entry is touched.</li>
+  <li><strong>Shutdown is a flag plus a broadcast.</strong> Every wait loop includes <code>!shutdown</code>. A fetcher already inside <code>backing_fetch</code> finishes the call, sees the flag, and emits <code>ABORT</code> without inserting.</li>
+</ul>
+
+<h2>3. Verification and debugging</h2>
+<div class="tablewrap"><table>
+  <tr><th>Check</th><th>What it shows</th></tr>
+  <tr><td>Provided trace verifier (<code>tests/check_p3.py</code>)</td><td>Replays traces and checks the event log: no key fetched twice at once, <code>active_fetches &lt;= max_fetches</code>, one terminal event per request, evictions match allocations, final <code>STATS</code> match the events.</td></tr>
+  <tr><td>Stampede trace, 4 clients</td><td>6 requests, 2 backing fetches (<code>A</code> once, <code>B</code> once).</td></tr>
+  <tr><td>Throttle trace, 6 distinct misses, <code>-f 2</code></td><td><code>peak_fetches=2/2</code>, never above the cap.</td></tr>
+  <tr><td>Failure and oversize trace</td><td>Threads waiting on a failed fetch get <code>COALESCED_FAIL</code> instead of hanging.</td></tr>
+  <tr><td>Shutdown trace</td><td>Threads blocked on the throttle or on an in-flight key all exit.</td></tr>
+  <tr><td>Stress trace, 2/4/8 clients, <code>-f 1/2/4</code>, <code>--jitter</code></td><td>Random backing latency shuffles interleavings.</td></tr>
+  <tr><td>Helgrind on stampede and stress</td><td>0 errors reported.</td></tr>
+  <tr><td>Valgrind <code>--leak-check=full</code> on stress and shutdown</td><td>0 errors, all heap blocks freed.</td></tr>
+</table></div>
+
+<h3>Mutation checks: proving the design choices matter</h3>
+<p>I broke the code on purpose in a scratch copy to confirm that the safeguards are load-bearing.</p>
+<ul>
+  <li><strong>Remove the <code>while (fli.waiters &gt; 0)</code> drain loop.</strong> Valgrind reports <code>Invalid read of size 4</code>. Waiters were reading an in-flight record on a stack frame that had already returned.</li>
+  <li><strong>Hold the lock across <code>backing_fetch</code>.</strong> The stampede check fails with <code>coalesced_hits=0</code>, because no waiter ever gets to register while the lock is held.</li>
+</ul>
+
+<h3>A flaky check in the provided harness</h3>
+<div class="note">
+<p>The provided <code>parallel_hits</code> check fails intermittently on a 2-core Linux machine, roughly 1 run in 4 under <code>--stress</code>. In the failing logs all six <code>HIT</code>s complete before the slow <code>MISS</code> appears. The thread that took the slow request had not yet reached <code>handle_get</code>, so that is scheduling in the provided dispatcher, not the cache. The check needs overlap the harness cannot guarantee. A deterministic version would hold the hits back until <code>FETCH_START</code> appears.</p>
+</div>
+
+<h2>4. Evidence</h2>
+<h3>Stampede: five requests for <code>A</code>, one fetch</h3>
+<pre><code>$ ./cachelab 1024 test_tr/stampede.trace 4 -f 2 -a first -e clock --barrier-start
+MISS req=0 client=3 key=A
+FETCH_START req=0 client=3 key=A active=1/2
+COALESCED_WAIT req=2 client=1 key=A
+COALESCED_WAIT req=3 client=2 key=A
+COALESCED_WAIT req=1 client=0 key=A
+FETCH_DONE req=0 client=3 key=A size=200
+ALLOC req=0 client=3 key=A addr=24 size=200
+COALESCED_HIT req=3 client=2 key=A
+...
+STATS hits=1 coalesced_hits=3 misses=2 fetches=2 fetch_fails=0 peak_fetches=1/2 ...</code></pre>
+
+<h3>Throttle: six misses, never more than two fetches at once</h3>
+<pre><code>$ ./cachelab 1024 test_tr/throttle.trace 6 -f 2 -a first -e fifo --barrier-start
+MISS req=0 client=0 key=K1
+FETCH_START req=0 client=0 key=K1 active=1/2
+MISS req=2 client=2 key=K3
+FETCH_START req=2 client=2 key=K3 active=2/2
+MISS req=1 client=1 key=K2          &lt;- queued behind the throttle
+MISS req=3 client=3 key=K4
+...
+FETCH_DONE req=0 client=0 key=K1 size=100
+FETCH_START req=5 client=5 key=K6 active=2/2   &lt;- slot freed, next waiter proceeds
+...
+STATS ... fetches=6 ... peak_fetches=2/2 ...</code></pre>
+
+<h3>Failure handling: waiters on a failed fetch do not hang</h3>
+<pre><code>FETCH_START req=0 client=1 key=broken_key active=1/2
+COALESCED_WAIT req=1 client=0 key=broken_key
+COALESCED_WAIT req=2 client=2 key=broken_key
+FETCH_FAIL req=0 client=1 key=broken_key
+COALESCED_FAIL req=2 client=2 key=broken_key
+COALESCED_FAIL req=1 client=0 key=broken_key</code></pre>
+
+<h3>Eviction driven by fetches</h3>
+<p>Victim selection is the provided FIFO/Clock code. My fetch path calls it when an insert needs room. On the provided eviction trace (keys A to F, with <code>B</code> re-read before <code>F</code> arrives), the two policies diverge as expected:</p>
+<div class="tablewrap"><table>
+  <tr><th>Policy</th><th>Evicted when <code>E</code> arrives</th><th>Evicted when <code>F</code> arrives</th></tr>
+  <tr><td>FIFO</td><td>A</td><td>B (oldest)</td></tr>
+  <tr><td>Clock</td><td>A</td><td>C (B's reference bit was set by the re-read)</td></tr>
+</table></div>
+
+<h2>5. Limitations and what I would do next</h2>
+<ul>
+  <li><strong>One global lock.</strong> That is fine for this workload. A real cache would shard locks by hash bucket and keep the pool allocator under its own lock.</li>
+  <li><strong>Shared condition variable</strong> causes spurious wakeups under heavy contention. Per-key condition variables would fix it.</li>
+  <li><strong>Coalesced hit can race with eviction.</strong> A waiter reports <code>COALESCED_HIT</code> when the fetch succeeded, even if another thread evicted the entry before the waiter woke.</li>
+  <li><strong>Fetch outcomes are magic integers</strong> (1 success, 2 fail or reject, 3 abort). They should be an <code>enum</code>.</li>
+  <li><strong>Unchecked init calls:</strong> <code>cache_init</code> ignores the return values of <code>pthread_mutex_init</code> and <code>pthread_cond_init</code>.</li>
+  <li><strong>In-flight table is a linked list,</strong> so lookup is linear in the number of in-flight keys.</li>
+</ul>
+</main>
+
+<footer>
+  <p><a href="../index.html">Home</a> &middot; <a href="https://github.com/MBader1/async-cachelab">Repository</a> &middot; <a href="mailto:mbader@csus.edu">mbader@csus.edu</a></p>
+</footer>
+</div>
+</body>
+</html>
