@@ -111,6 +111,15 @@
   <li><strong>Hold the lock across <code>backing_fetch</code>.</strong> The stampede check fails with <code>coalesced_hits=0</code>, because no waiter ever gets to register while the lock is held.</li>
 </ul>
 
+<h3>A real bug: mutual wait between the fetcher and its waiters</h3>
+<p>Early in development, threads hung on condition variables. The fetching thread was waiting for its coalesced waiters to finish, while those waiters were waiting for the fetching thread, and nothing woke either side. Each side's wait predicate depended on the other side making progress and signaling it.</p>
+<p><strong>Diagnosis.</strong> There are two handoffs, and each one needs its own wakeup:</p>
+<ol>
+  <li>The fetcher sets <code>done = 1</code> and must <code>broadcast</code>, or waiters sleep forever on <code>!done</code>.</li>
+  <li>Each waiter decrements <code>waiters</code> and must <code>broadcast</code>, or the fetcher sleeps forever on <code>waiters &gt; 0</code>. This is the drain loop that keeps the stack-allocated in-flight record alive.</li>
+</ol>
+<p><strong>Fix.</strong> Every state change that another thread's predicate depends on is now followed by a <code>pthread_cond_broadcast</code> on the shared condition variable, and every wait is a loop that re-checks its own predicate. Shutdown also sets its flag and broadcasts, so a stuck wait can always be broken. The two broadcasts are in <code>handle_get</code> (<code>fl-&gt;waiters--</code> followed by a broadcast, and <code>fli.done = 1</code> followed by a broadcast).</p>
+  
 <h3>A flaky check in the provided harness</h3>
 <div class="note">
 <p>The provided <code>parallel_hits</code> check fails intermittently on a 2-core Linux machine, roughly 1 run in 4 under <code>--stress</code>. In the failing logs all six <code>HIT</code>s complete before the slow <code>MISS</code> appears. The thread that took the slow request had not yet reached <code>handle_get</code>, so that is scheduling in the provided dispatcher, not the cache. The check needs overlap the harness cannot guarantee. A deterministic version would hold the hits back until <code>FETCH_START</code> appears.</p>
