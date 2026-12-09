@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mohammed Bader - Systems and Concurrent Software</title>
+<meta name="description" content="Mohammed Bader, computer science undergraduate at Sacramento State graduating December 2026. Systems programming and concurrency in C. Portfolio and project writeups.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="name" href="index.html">Mohammed Bader</a>
+  <nav>
+    <a href="projects/async-cachelab.html">Project</a>
+    <a href="https://github.com/MBader1">GitHub</a>
+    <a href="mailto:mbader@csus.edu">Email</a>
+  </nav>
+</header>
+
+<main>
+<h1>Mohammed Bader</h1>
+<p class="lede">Computer science undergraduate at Sacramento State, graduating December 2026. I write systems software in C and care about getting concurrency and memory management right.</p>
+
+<p>My featured project is a multithreaded cache that fetches from a slow backing store on a miss. I wrote the synchronization layer: request coalescing, a bounded fetch throttle, and clean shutdown. I checked it with trace-property tests, Helgrind and Valgrind. The writeup covers the design, what I tested, and where it falls short.</p>
+
+<div class="links">
+  <a href="mailto:mbader@csus.edu">mbader@csus.edu</a>
+  <a href="https://github.com/MBader1">github.com/MBader1</a>
+</div>
+
+<h2>Featured project</h2>
+<div class="card">
+  <h3><a href="projects/async-cachelab.html">async-cachelab: a concurrent fetch-on-miss cache in C</a></h3>
+  <p>Many client threads share one cache over a memory pool. Duplicate misses for the same key trigger one fetch, concurrent fetches are capped, hits are not blocked by slow fetches, and shutdown wakes every waiting thread. The case study covers the lock discipline, the in-flight record lifetime problem, how it was tested, and the limits of the single-lock design.</p>
+  <p class="meta">C11, pthreads, Valgrind/Helgrind, Python test harness</p>
+  <div class="links">
+    <a href="projects/async-cachelab.html">Read the case study</a>
+    <a href="https://github.com/MBader1/async-cachelab">Source on GitHub</a>
+    <a href="https://github.com/MBader1/async-cachelab/blob/main/cache.c">cache.c</a>
+  </div>
+</div>
+
+<h2>About</h2>
+<p>I am finishing a bachelor's degree in computer science. The project above comes from a systems course in which the instructor supplied the memory pool, hash index, backing store and test harness, and I wrote the concurrency layer. I mark that boundary in the writeup and in the repo README.</p>
+</main>
+
+<footer>
+  <p>Contact: <a href="mailto:mbader@csus.edu">mbader@csus.edu</a> &middot; <a href="https://github.com/MBader1">GitHub</a></p>
+</footer>
+</div>
+</body>
+</html>
